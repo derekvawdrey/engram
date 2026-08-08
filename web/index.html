@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engram — memory in the weights</title>
+<meta name="description" content="Engram writes facts into a language model's weights with a small LoRA fine-tune, and reports what each bake cost: recall, retention and held-out perplexity, before and after.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='20' height='20' rx='5' fill='%231f5f8b'/%3E%3Ccircle cx='12' cy='12' r='3.6' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <div class="brand">
+      <svg class="brand__mark" viewBox="0 0 24 24" width="30" height="30" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".45"/>
+        <path d="M6 12h3.2M14.8 12H18M12 6v3.2M12 14.8V18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".55"/>
+        <circle cx="12" cy="12" r="3.1" fill="currentColor"/>
+      </svg>
+      <div class="brand__text">
+        <h1>Engram</h1>
+        <p>Facts written into the weights — not into the context window.</p>
+      </div>
+    </div>
+
+    <div class="topbar__right">
+      <div id="status-strip" class="status" aria-live="polite" aria-label="Server status"></div>
+      <button id="theme-toggle" class="btn btn--ghost btn--icon" type="button" aria-label="Switch theme">
+        <span class="theme-toggle__slot" aria-hidden="true"></span>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div id="banner-slot" class="wrap banner-slot"></div>
+
+<nav class="tabs wrap" aria-label="Sections">
+  <div class="tabs__scroll" role="tablist">
+    <button class="tab" role="tab" type="button" id="tab-memories" aria-controls="panel-memories" data-tab="memories">Memories</button>
+    <button class="tab" role="tab" type="button" id="tab-bake"     aria-controls="panel-bake"     data-tab="bake">Bake</button>
+    <button class="tab" role="tab" type="button" id="tab-ask"      aria-controls="panel-ask"      data-tab="ask">Ask</button>
+    <button class="tab" role="tab" type="button" id="tab-history"  aria-controls="panel-history"  data-tab="history">History</button>
+  </div>
+</nav>
+
+<main id="main" class="wrap">
+
+  <!-- ── Memories ─────────────────────────────────────────────────────── -->
+  <section id="panel-memories" class="panel" role="tabpanel" aria-labelledby="tab-memories" tabindex="-1">
+    <div class="panel__head">
+      <h2>Memories</h2>
+      <p class="lede">
+        Each memory is one thing you want the model to know. Nothing here is retrieved at
+        answer time — it is written into the weights the next time you bake.
+      </p>
+    </div>
+
+    <aside class="note note--tip">
+      <h3>Why the question/answer pairs matter</h3>
+      <p>
+        The model is taught to <em>answer questions</em>, so questions are the training
+        signal. A memory with at least one Q&amp;A pair is learned far more reliably than a
+        bare sentence. Engram trains on several rewordings of each question and holds one
+        back, unseen, to score the bake with.
+      </p>
+    </aside>
+
+    <div id="memory-form-slot"></div>
+    <div id="memory-list-slot"></div>
+  </section>
+
+  <!-- ── Bake ─────────────────────────────────────────────────────────── -->
+  <section id="panel-bake" class="panel" role="tabpanel" aria-labelledby="tab-bake" tabindex="-1" hidden>
+    <div class="panel__head">
+      <h2>Bake</h2>
+      <p class="lede">
+        A bake retrains a fresh adapter over your whole memory set and measures the model
+        before and after. It takes tens of seconds to a few minutes, and only one can run
+        at a time.
+      </p>
+    </div>
+
+    <div id="bake-action-slot"></div>
+    <div id="bake-config-slot"></div>
+    <div id="bake-progress-slot"></div>
+    <div id="bake-result-slot"></div>
+  </section>
+
+  <!-- ── Ask ──────────────────────────────────────────────────────────── -->
+  <section id="panel-ask" class="panel" role="tabpanel" aria-labelledby="tab-ask" tabindex="-1" hidden>
+    <div class="panel__head">
+      <h2>Ask</h2>
+      <p class="lede">
+        Put a question to the model that is loaded right now — the active bake if there is
+        one, otherwise the untouched base model.
+      </p>
+    </div>
+
+    <form id="ask-form" class="card ask-card" novalidate>
+      <label class="field">
+        <span class="field__label">Question</span>
+        <input id="ask-input" class="input input--lg" type="text" name="question" autocomplete="off"
+               placeholder="Which port does the staging database run on?">
+      </label>
+      <div class="ask-card__actions">
+        <button id="ask-submit" class="btn btn--primary" type="submit">Ask</button>
+      </div>
+      <p class="closed-book">
+        <span class="closed-book__mark" aria-hidden="true"></span>
+        <span>
+          <strong>Closed book.</strong> The prompt contains one fixed system line and your
+          question — no memory text, no retrieved passages, no tools. If a stored memory's
+          wording ever reaches a prompt the server raises rather than answering.
+        </span>
+      </p>
+    </form>
+
+    <div id="ask-result-slot" aria-live="polite"></div>
+    <div id="ask-history-slot"></div>
+  </section>
+
+  <!-- ── History ──────────────────────────────────────────────────────── -->
+  <section id="panel-history" class="panel" role="tabpanel" aria-labelledby="tab-history" tabindex="-1" hidden>
+    <div class="panel__head">
+      <h2>History</h2>
+      <p class="lede">
+        Every bake, with the probes it was scored on. Expand one to see exactly which facts
+        stuck and whether any general knowledge was disturbed.
+      </p>
+    </div>
+    <div id="history-slot"></div>
+  </section>
+
+</main>
+
+<footer class="footer wrap">
+  <p>
+    Engram writes memories into a model with a small LoRA fine-tune and a KL anchor on
+    neutral prose, so recall goes up without the rest of the model drifting. Every bake
+    reports what it cost.
+  </p>
+  <p class="footer__meta">
+    <span id="footer-model" class="mono"></span>
+  </p>
+</footer>
+
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+<noscript>
+  <div class="wrap"><div class="note note--bad"><p>This interface needs JavaScript enabled.</p></div></div>
+</noscript>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

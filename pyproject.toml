@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "engram"
+version = "0.1.0"
+description = "Write facts permanently into a language model's weights, without breaking it."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Derek Vawdrey" }]
+keywords = ["llm", "memory", "lora", "fine-tuning", "catastrophic-forgetting"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "torch>=2.1",
+  "transformers>=4.40",
+  "peft>=0.10",
+  "accelerate>=0.30",
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.29",
+  "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+engram = "engram.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/derekvawdrey/engram"
+Issues = "https://github.com/derekvawdrey/engram/issues"
+
+[tool.setuptools.packages.find]
+include = ["engram*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
