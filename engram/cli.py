@@ -53,9 +53,12 @@ def cmd_add(args) -> int:
         for pair in qa:
             print(f"          Q {pair['question']}  ->  {pair['answer']}")
     else:
-        # Prose alone teaches the fact far less reliably than a question does, and the
-        # user is the cheapest source of a good question.
-        print("          no Q&A given — recall is much better with at least one")
+        # A bake will now write its own question for this (see `engram/widen.py`), which
+        # is what stops a prose-only memory being taught in no askable form at all. It
+        # is still a fallback: the user knows what they will ask later and the rules do
+        # not, so a supplied pair is worth more than a synthesized one.
+        print("          no Q&A given — Engram will write one from this sentence at")
+        print("          bake time, but recall is better with one you wrote")
     dirty = store.dirty_count()
     print(f"\n{dirty} memor{'y' if dirty == 1 else 'ies'} not in the model yet. "
           f"Run: engram bake")
@@ -109,6 +112,12 @@ def _progress(event: dict) -> None:
               f"{event.get('n_memories')} memories "
               f"({event.get('n_probes')} held-out probes)  {elapsed:.0f}s")
         print()
+        widen = event.get("widen") or {}
+        if widen.get("facts"):
+            families = ", ".join(f"{n} {name}"
+                                 for name, n in sorted(widen["by_family"].items()))
+            print(f"  widened: {widen['facts']} facts taught in a shape you did not "
+                  f"write ({families})")
     elif stage in ("measured_before", "measured_after"):
         which = "before" if stage == "measured_before" else "after "
         _line(f"{which}: recall {_fmt(event.get('recall'))}  "
@@ -132,10 +141,17 @@ def _summary_table(summary: dict) -> None:
         delta = "—" if before is None or after is None else format(after - before,
                                                                   "+" + spec)
         print(f"{name:<14}{_fmt(before, spec):>10}{_fmt(after, spec):>10}{delta:>12}")
+    by_source = summary.get("recall_by_source") or {}
+    if len(by_source) > 1:
+        parts = ", ".join(f"{name} {_fmt(d['recall'])} ({d['n']})"
+                          for name, d in by_source.items())
+        print(f"{'  of which':<14}{parts}")
     print(f"\nbake {summary.get('bake_id')} — {summary.get('memories')} memories, "
           f"{summary.get('examples')} examples, {summary.get('seconds')}s")
     print("recall is measured on phrasings the model was never trained on.")
     print("retention and perplexity say whether the model is still itself.")
+    if "widen" in by_source:
+        print("'widen' probes ask directions Engram synthesized, not ones you wrote.")
 
 
 def cmd_bake(args) -> int:
@@ -146,6 +162,8 @@ def cmd_bake(args) -> int:
         overrides["epochs"] = args.epochs
     if args.paraphrases is not None:
         overrides["paraphrases_per_fact"] = args.paraphrases
+    if args.engine is not None:
+        overrides["engine"] = args.engine
 
     memories = store.to_memories()
     if not memories:
@@ -162,13 +180,13 @@ def cmd_bake(args) -> int:
 
 
 def cmd_ask(args) -> int:
-    from .engine import ClosedBookViolation, answer, load_base, load_with_adapter
+    from .engine import ClosedBookViolation, answer, load_base, load_bake
 
     bake_id = store.get_active_bake_id()
     bake = store.get_bake(bake_id) if bake_id else None
     if bake and bake.get("adapter_path"):
-        model, tok = load_with_adapter(bake["adapter_path"])
-        source = f"bake {bake_id}"
+        model, tok = load_bake(bake)
+        source = f"bake {bake_id} ({bake.get('config', {}).get('engine', 'lora')})"
     else:
         model, tok = load_base()
         source = "base model (nothing baked yet)"
@@ -219,7 +237,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list", help="list stored memories")
     p.set_defaults(func=cmd_list)
 
-    p = sub.add_parser("bake", help="write every memory into the weights")
+    p = sub.add_parser("bake", help="write every memory into the model")
+    p.add_argument("--engine", choices=["lora", "addressed"], default=None,
+                   help="mechanism that writes the bake (default: lora)")
     p.add_argument("--epochs", type=int, default=None,
                    help=f"default {TrainConfig.epochs}")
     p.add_argument("--paraphrases", type=int, default=None,

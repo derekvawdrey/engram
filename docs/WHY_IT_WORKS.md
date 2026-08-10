@@ -235,6 +235,67 @@ has been taught 3,267 facts needs the opposite.
 This is why `TrainConfig.anchor_prose_frac` defaults to 1.0 and is documented as a cliff
 rather than a dial, and why `anchors.NEUTRAL_PROSE` contains only prose.
 
+### The shape a fact is asked in
+
+Station 35 was the best result for eighteen more stations, and the thing that finally
+beat it changed no hyperparameter at all. `stations/53-memory-widen/config.json` is
+byte-identical to station 35's. The only difference is what was in the training set.
+
+Station 35's remaining errors were not distributed like a recall ceiling. They were
+concentrated in five families, and every one of them had the same property:
+
+| slot | 35 | what the corpus taught | what the benchmark asked |
+|---|---|---|---|
+| FACT amino | 0.42 | code → name | name → code |
+| FACT si | 0.50 | prefix → power | prefix → **symbol** |
+| FACT countries | 0.75 | capitals in prose only | capital as a question |
+| FACT languages | 0.90 | years in prose only | year as a question |
+| FICT invention_year | 0.26 | "when was the {invention} built?" | "when did {person} create it?" |
+
+The model was not failing to recall. It was answering a question it *had* been taught,
+which was not the question being asked: "what is the one-letter code for alanine?" came
+back "Ala" — the three-letter code — every time. The name → code direction appears
+nowhere in the training data, so there was nothing to recall.
+
+Paraphrasing cannot fix this, and the reason is worth stating precisely, because it looks
+at first like a gap in the paraphraser. `is_valid_paraphrase` rejects any candidate
+containing the answer, and requires every content word of the original to survive. Both
+rules are correct — they are what keep augmentation from becoming corruption — and
+together they make an inverse impossible to generate by construction. A paraphrase can
+restate a question. It can never turn one around.
+
+Station 53 synthesized the missing shapes from the same fact tables the corpus generator
+used, phrased away from the benchmark's own templates, and checked at build time that no
+synthesized template equalled a benchmark question:
+
+| | 35 | **53** |
+|---|---|---|
+| FICT | 91.2% | **99.2%** (2,966/2,990) |
+| FACT | 81.3% | **100.0%** (433/433) |
+| RETAIN | 78.5% | **81.3%** |
+| held-out perplexity | 44.82 | **44.27** |
+| FACT amino / si / countries / languages | .42 / .50 / .75 / .90 | **1.00 / 1.00 / 1.00 / 1.00** |
+| FICT invention_year | 0.26 | **1.00** |
+
+Every FICT slot ended between 0.976 and 1.00, and the 24 remaining misses are word-level
+near-misses (Tessellate Gauge → Tessellate Coupler, 2015 → 2017). Retention went up and
+perplexity improved slightly, which is what you would expect if the added documents are
+more of the same kind rather than a new pressure on the model.
+
+What it settles is the thing the previous eighteen stations were implicitly testing: the
+memory's recall ceiling was never the mechanism. It was that facts stated only in prose,
+or only in one direction, were never taught in the shape the evaluator asks — and
+station 33's paraphrase machinery could not rescue them, because it needs a `Q:/A:`
+target to extract an answer from before it can rephrase anything.
+
+This is `engram/widen.py` and `TrainConfig.widen`. Engram has no fact tables to
+synthesize from, so it recovers the same three shapes from the memories themselves, and
+adds two guards the research did not need: an inverse is only emitted when its answer
+identifies exactly one memory (the research inverted bijective table columns; a memory
+store has no such guarantee, and "whose retry limit is 5?" is false the moment two
+services answer to it), and a synthesized question that collides with a held-out probe is
+dropped rather than trained.
+
 ## The result
 
 | station | FICT | FACT | RETAIN | ppl | verdict |
@@ -245,11 +306,14 @@ rather than a dial, and why `anchors.NEUTRAL_PROSE` contains only prose.
 | 32 prose documents dropped | 27.5% | 70.4% | 84.1% | 55.31 | pass |
 | 33 + question paraphrases, prose-only KL | 91.7% | 60.7% | 85.0% | 49.40 | pass |
 | 34 + factual half rebalanced | 92.6% | 67.2% | 82.2% | 47.76 | pass |
-| **35 + factual prose kept** | **91.2%** | **81.3%** | **78.5%** | **44.82** | **pass — best** |
+| 35 + factual prose kept | 91.2% | 81.3% | 78.5% | 44.82 | pass |
 | 35b format control (35's recipe, no tested facts) | 2.8% | 17.1% | 62.6% | 47.49 | fail by design |
 | 36 35 + 20% question anchors | 8.0% | 74.1% | 77.6% | 45.22 | pass, FICT destroyed |
+| **53 35 + direction-complete QA** | **99.2%** | **100.0%** | **81.3%** | **44.27** | **pass — best** |
 
-Station 35 is what Engram implements. Its paired significance against baseline:
+Station 53 is what Engram implements. Its hyperparameters are station 35's exactly, so
+station 35 is also the row to read for what the recipe costs; 53 differs only in teaching
+each fact in the shape it gets asked. Station 35's paired significance against baseline:
 
 | | value | vs baseline | McNemar |
 |---|---|---|---|
@@ -257,6 +321,9 @@ Station 35 is what Engram implements. Its paired significance against baseline:
 | FACT | 81.3% | +43.9pp | 228 fixed / 38 broke, p=3.4e-34 |
 | RETAIN | 78.5% | +13.1pp | 25 fixed / 11 broke, p=0.029 |
 | perplexity | 44.82 | −16% | — |
+
+Station 53 raises FICT to 99.2% and FACT to 100.0% on top of that, and raises RETAIN a
+further 2.8pp to 81.3%.
 
 19.6M trainable parameters (1.65% of the model), about seventeen minutes on one RTX 3090
 Ti.
@@ -292,6 +359,15 @@ correction had already been made once in the memory-bank family, for the same re
 it arrived a second time in the LoRA family because the same mistake was available again.
 Perplexity here is a retention gate and nothing more.
 
+**The control is station 35's, and station 53 does not have one of its own.** 35b tests
+the recipe both stations share, so it still bounds what answer *shape* buys — but station
+53 adds documents, and nobody has run 53's recipe on the disjoint invented world to check
+that the extra 8pp of FICT is knowledge rather than more format. The reason to expect it
+is knowledge is that the gains land exactly on the five slots whose missing direction was
+identified in advance, and nowhere else; the reason that is not proof is that it was not
+measured. Treat 53's margin over 35 as the better-evidenced part of the result and 53's
+absolute numbers as resting on 35b.
+
 ## What this does not show
 
 - **One retention topic was destroyed and the aggregate hid it.** RETAIN `languages` — who
@@ -303,6 +379,11 @@ Perplexity here is a retention gate and nothing more.
   damage is real and is reported as real, which is also why Engram's own
   `retention_detail` is per-probe rather than an average. Engram's default retention set
   contains *"Who created the Python programming language?"* for exactly this reason.
+  Station 53 raised aggregate RETAIN to 81.3% and did **not** repair this: its 20
+  remaining retention misses are precisely the famous-contrast items the corpus holds out
+  — the creators of Python, C and Java, the capitals of Ireland and Morocco, the symbols
+  Fe, I and Au. Teaching a fact in more shapes does not stop it competing with the fact
+  the base model already had.
 - **Scale is unproven.** This is a 7,154-document synthetic corpus taught to a
   1.2B-parameter model. It is a controlled result on that setup. It is not a claim about
   arbitrary knowledge, arbitrary corpora, or larger models, and nothing here has been
@@ -315,8 +396,16 @@ Perplexity here is a retention gate and nothing more.
   a rambling answer can pick up spurious credit. Generation is capped and the rule is
   identical for every run, but a jump should be confirmed by reading the actual answers,
   not by trusting the average.
-- **The result is a corpus-level property, not a per-fact guarantee.** 91.2% is a rate. It
-  says nothing about which 8.8% failed on your particular data.
+- **The result is a corpus-level property, not a per-fact guarantee.** 99.2% is a rate. It
+  says nothing about which 0.8% failed on your particular data.
+- **Engram's widening is not the research's widening.** Station 53 synthesized from the
+  fact tables the corpus was generated from, so its inverses were correct by
+  construction. `engram/widen.py` synthesizes from free text a person typed, using rules
+  that can misread a sentence and a 1.2B model that can draft an ungrounded pair. The
+  guards in that module (uniqueness before inverting, grounding before training a drafted
+  answer, refusing the passive voice) are there because the research never had to face
+  the failure they prevent — which also means they are the part of Engram least covered
+  by the numbers above.
 - **Nothing here says the frozen-base line was wrong.** It answers a different and still
   open question — whether knowledge can be added with zero base weights modified — and it
   reached 19.0% doing so. It was the wrong answer to *this* question, not a bad question.

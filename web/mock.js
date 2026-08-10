@@ -86,6 +86,7 @@ const db = {
 };
 
 const CONFIG = {
+  engine: 'lora',            // the mock only choreographs the lora recipe
   rank: 32, alpha: 64, dropout: 0.0, lr: 0.0001, epochs: 2, batch_size: 8, max_len: 512,
   targets: ['q_proj', 'k_proj', 'v_proj', 'out_proj', 'w1', 'w2', 'w3'],
   paraphrases_per_fact: 4,
@@ -124,7 +125,15 @@ function heldOutProbes(memories) {
   for (const m of memories) {
     for (const p of m.qa || []) {
       if (!p.question || !p.answer) continue;
-      out.push({ memory_id: m.id, question: reword(p.question), answer: p.answer, trained_question: p.question });
+      out.push({ memory_id: m.id, question: reword(p.question), answer: p.answer,
+                 trained_question: p.question, source: 'user', family: '' });
+    }
+    // Station 53: the inverse direction, which no paraphrase of the above can reach.
+    const first = (m.qa || [])[0];
+    if (first && first.question && first.answer) {
+      out.push({ memory_id: m.id, question: `Whose answer is ${first.answer}?`,
+                 answer: m.text.split(' ').slice(0, 3).join(' '),
+                 trained_question: first.question, source: 'widen', family: 'inverse' });
     }
   }
   return out;
@@ -154,7 +163,7 @@ function seedBakes() {
   const secondBefore = { recall: 0.0, retention: 0.917, perplexity: 22.9, ...detailFor(probes, { recallRate: 0, retentionMisses: [4] }) };
 
   const mk = (id, before, after, extra) => ({
-    bake_id: id, memories: extra.memories, examples: extra.examples,
+    bake_id: id, engine: 'lora', memories: extra.memories, examples: extra.examples,
     recall: after.recall, recall_before: before.recall,
     retention: after.retention, retention_before: before.retention,
     perplexity: after.perplexity, perplexity_before: before.perplexity,
@@ -168,12 +177,14 @@ function seedBakes() {
 
   db.bakeDetail[SECOND_BAKE] = {
     summary: db.bakes[0], config: { ...CONFIG },
-    stats: { n_memories: 4, n_examples: 44, by_kind: { qa: 8, paraphrase: 32, prose: 4 }, prose_fraction: 0.0909, n_probes: probes.length },
+    stats: { n_memories: 4, n_examples: 44, by_kind: { qa: 8, paraphrase: 32, prose: 4, widen: 12 }, prose_fraction: 0.0909, n_probes: probes.length,
+             widen: { facts: 6, by_family: { prose: 2, inverse: 3, bridge: 1 }, probes: 6, memories: 4, dropped_probe_collisions: 0 } },
     before: secondBefore, after: secondAfter,
   };
   db.bakeDetail[FIRST_BAKE] = {
     summary: db.bakes[1], config: { ...CONFIG, anchor_prose_frac: 0.5, epochs: 4 },
-    stats: { n_memories: 3, n_examples: 29, by_kind: { qa: 6, paraphrase: 20, prose: 3 }, prose_fraction: 0.1034, n_probes: probes.length },
+    stats: { n_memories: 3, n_examples: 29, by_kind: { qa: 6, paraphrase: 20, prose: 3, widen: 0 }, prose_fraction: 0.1034, n_probes: probes.length,
+             widen: { facts: 0, by_family: {}, probes: 0, memories: 0, dropped_probe_collisions: 0 } },
     before: firstBefore, after: firstAfter,
   };
 }
@@ -247,13 +258,19 @@ function bakeStream() {
   const t0 = Date.now();
   const el = () => Math.round((Date.now() - t0) / 100) / 10;
 
+  const engine = (db.pendingConfig && db.pendingConfig.engine) || CONFIG.engine || 'lora';
   const pending = db.memories.length;
   const examples = db.memories.reduce((n, m) => n + (m.qa || []).length * 5 + 1, 0);
+  const cells = db.memories.reduce((n, m) => n + (m.qa || []).length, 0);
   const probes = heldOutProbes(db.memories);
   const totalSteps = Math.max(12, Math.ceil((examples * CONFIG.epochs) / CONFIG.batch_size));
 
+  // The addressed engine never trains, so its mock makes a much shorter run and
+  // reports the base model's own retention/perplexity (the weights do not move).
   const before = { recall: 0.0, retention: 0.917, perplexity: 22.9, ...detailFor(probes, { recallRate: 0, retentionMisses: [4] }) };
   const after = { recall: 0.9, retention: 0.917, perplexity: 22.1, ...detailFor(probes, { recallRate: 0.9, retentionMisses: [4] }) };
+  const addressedAfter = { recall: 0.92, retention: before.retention, perplexity: before.perplexity,
+                           ...detailFor(probes, { recallRate: 0.92, retentionMisses: [4] }) };
 
   return new ReadableStream({
     async start(controller) {
@@ -267,13 +284,54 @@ function bakeStream() {
       await sleep(1100);
       emit('built', {
         n_memories: pending, n_examples: examples, n_probes: probes.length,
-        by_kind: { qa: probes.length, paraphrase: examples - probes.length - pending, prose: pending },
+        by_kind: { qa: probes.length, paraphrase: examples - probes.length - pending, prose: pending, widen: pending * 2 },
         prose_fraction: pending / examples, memories_without_questions: 1,
+        widen: { facts: pending, by_family: { prose: 1, inverse: pending - 1 }, probes: pending,
+                 memories: pending, dropped_probe_collisions: 0 },
       });
 
       emit('measuring_before', { message: 'measuring the untouched model' });
       await sleep(2600);
       emit('measured_before', { recall: before.recall, retention: before.retention, perplexity: before.perplexity });
+
+      if (engine === 'addressed') {
+        emit('built_addresses', { n_cells: cells, n_memories: pending, n_probes: probes.length });
+        await sleep(1200);
+        emit('measuring_addresses', { n_phrasings: cells * 5, n_cells: cells, layer: 15,
+                                      message: `${cells * 5} address phrasings at layer 15` });
+        await sleep(1600);
+        emit('calibrating_gate', { message: 'calibrating gates' });
+        await sleep(900);
+        emit('calibrated', { message: 'gate: 96.8% positive admission, replay leak 0.02%' });
+        emit('measuring_values', { message: `measuring ${cells} value trajectories` });
+        await sleep(1400);
+        const bakeIdFor = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+        emit('saved', { adapter_path: `~/.engram/adapters/${bakeIdFor}` });
+        emit('measuring_after', { message: 'measuring the addressed model' });
+        await sleep(2200);
+        emit('measured_after', { recall: addressedAfter.recall, retention: addressedAfter.retention,
+                                 perplexity: addressedAfter.perplexity });
+        const asummary = {
+          bake_id: bakeIdFor, engine: 'addressed', memories: pending, examples: cells,
+          recall: addressedAfter.recall, recall_before: before.recall,
+          retention: addressedAfter.retention, retention_before: before.retention,
+          perplexity: addressedAfter.perplexity, perplexity_before: before.perplexity,
+          seconds: el(), active: true, created_at: now(),
+        };
+        db.bakes.forEach((b) => { b.active = false; });
+        db.bakes.unshift(asummary);
+        db.bakeDetail[bakeIdFor] = { summary: asummary, config: { ...CONFIG, engine: 'addressed' },
+                                     stats: { n_memories: pending, n_cells: cells, n_probes: probes.length },
+                                     before, after: addressedAfter };
+        db.memories.forEach((m) => { m.baked_in = true; m.bake_id = bakeIdFor; });
+        db.activeBakeId = bakeIdFor;
+        db.baking = false;
+        db.jobId = null;
+        db.pendingConfig = null;
+        emit('done', asummary);
+        controller.close();
+        return;
+      }
 
       emit('training', { total_steps: totalSteps, trainable_params: 20185088, message: `${examples} examples, ${CONFIG.epochs} epochs` });
       for (let step = 10; step <= totalSteps; step += 10) {
@@ -303,7 +361,7 @@ function bakeStream() {
 
       // Commit the bake to the mock store.
       const summary = {
-        bake_id: bakeId, memories: pending, examples,
+        bake_id: bakeId, engine: 'lora', memories: pending, examples,
         recall: after.recall, recall_before: before.recall,
         retention: after.retention, retention_before: before.retention,
         perplexity: after.perplexity, perplexity_before: before.perplexity,
@@ -320,6 +378,7 @@ function bakeStream() {
       db.activeBakeId = bakeId;
       db.baking = false;
       db.jobId = null;
+      db.pendingConfig = null;
 
       emit('done', summary);
       controller.close();
@@ -393,6 +452,7 @@ async function handle(method, path, body) {
 
   if (path === '/api/bake' && method === 'POST') {
     if (db.baking) return json({ error: 'a bake is already running', job_id: db.jobId }, 409);
+    db.pendingConfig = (body && body.config) || null;
     db.baking = true;
     db.jobId = rid('j_');
     return json({ job_id: db.jobId }, 202);

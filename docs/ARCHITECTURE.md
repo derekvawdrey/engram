@@ -9,8 +9,10 @@ engram/
   config.py       TrainConfig, SYSTEM prompt, paths          research core
   anchors.py      training anchors + evaluation sets         research core
   paraphrase.py   phrasing expansion + validator             research core
+  widen.py        direction-complete QA (station 53)         research core
   examples.py     Memory -> tokenised examples + probes      research core
   trainer.py      LoRA loop, KL anchor, merge, BakeResult    research core
+  address.py      the addressed engine (no weights touched)  research core
   engine.py       load, generate closed-book, grade, measure research core
   store.py        SQLite persistence                         backend
   jobs.py         job runner, progress fan-out               backend
@@ -31,7 +33,7 @@ contract wins.
 
 | area | files | rule |
 |---|---|---|
-| Research core | `engram/{config,anchors,paraphrase,examples,engine,trainer}.py` | do not edit as part of feature work; see [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
+| Research core | `engram/{config,anchors,paraphrase,widen,examples,engine,trainer,address}.py` | do not edit as part of feature work; see [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
 | Backend | `engram/{store,jobs,api,cli}.py`, `tests/test_store.py`, `tests/test_api.py` | backend |
 | Frontend | `web/**` | frontend |
 | Docs | `README.md`, `docs/**`, `CONTRIBUTING.md` | docs |
@@ -47,7 +49,9 @@ the evidence requirement described in `CONTRIBUTING.md`.
 **`config.py`** — `TrainConfig` (the hyperparameters, with the load-bearing ones marked),
 `SYSTEM` (the system line, which must be byte-identical at bake and recall time),
 `BASE_MODEL`, and the data paths. Environment overrides: `ENGRAM_MODEL` for the base
-model, `ENGRAM_DATA` for the data directory (default `~/.engram`).
+model, `ENGRAM_DATA` for the data directory (default `~/.engram`). `engine` picks which
+mechanism a bake writes with: `"lora"` (the research recipe) or `"addressed"` (the
+address-decoded memory bank in `address.py`, which never touches the weights).
 
 **`anchors.py`** — two disjoint sets that are easy to confuse. `NEUTRAL_PROSE` (48
 passages) is *trained on*, as the target distribution of the KL retention term.
@@ -58,15 +62,32 @@ asserting it.
 **`paraphrase.py`** — `paraphrases_for()` plus `is_valid_paraphrase()`. Pure Python, no
 model required unless a `generate` callable is supplied. Deterministic without it.
 
-**`examples.py`** — `Memory`, `Example`, `build_examples()`, `batches()`, `collate()`.
-Needs a tokenizer; imports torch lazily inside `collate` only.
+**`widen.py`** — `widen()`, the three synthesis families (`prose_facts`,
+`inverse_facts`, `bridge_facts`) and their guards (`invertible_answers`, `grounded`,
+`question_key`). Also owns `suggest_qa()` / `_parse_suggestions()`, which `api.py`
+re-exports for `POST /api/memories/{id}/suggest` — the UI's drafted pairs and a bake's
+synthesized ones come from one implementation. Pure Python; never imports torch.
+
+**`examples.py`** — `Memory`, `Example`, `build_examples()`, `_widen_pass()`,
+`batches()`, `collate()`. Needs a tokenizer; imports torch lazily inside `collate` only.
+`_widen_pass` runs after every user question has been spent, so the held-out probes
+already exist and a synthesized phrasing can be checked against them before it is
+trained.
 
 **`trainer.py`** — `bake()` and `BakeResult`. Owns the training loop, the KL anchor
-(`kl_to_base`), adapter saving and the merge. Emits progress through an `on_progress`
-callback.
+(`kl_to_base`), adapter saving and the merge, and dispatches to `address.bake()` when
+`cfg.engine == "addressed"`. Emits progress through an `on_progress` callback.
 
-**`engine.py`** — `load_base()`, `load_with_adapter()`, `answer()`, `is_correct()`,
-`perplexity()`, `measure()`, and `assert_closed_book()` / `ClosedBookViolation`.
+**`address.py`** — the addressed engine: measures hidden states of the frozen base
+model, fits the address spaces and gate closed-form, records each answer's value
+trajectory, and at recall splices a nearest-neighbour decode onto one layer.
+`bake()` reuses the `BakeResult` contract, so the store, the jobs runner and the API
+serve it like any lora bake; `load()` is the recall-time counterpart of
+`engine.load_with_adapter`. See [`ADDRESSED_ENGINE.md`](ADDRESSED_ENGINE.md).
+
+**`engine.py`** — `load_base()`, `load_with_adapter()`, `load_bake()` (dispatches on
+the bake's recorded engine), `answer()`, `is_correct()`, `perplexity()`, `measure()`,
+and `assert_closed_book()` / `ClosedBookViolation`.
 
 ### Backend
 
@@ -142,15 +163,22 @@ shapes it must round-trip are fixed by `CONTRACT.md`.
   engram.db
   adapters/
     20260808-090500/
-      adapter_config.json         written by PEFT
-      adapter_model.safetensors   written by PEFT
+      adapter_config.json         written by PEFT (lora engine)
+      adapter_model.safetensors   written by PEFT (lora engine)
+      memory.pt / memory.json     the addressed memory (addressed engine)
       engram.json                 written by Engram
 ```
 
-`engram.json` records the bake id, the base model id, the full `TrainConfig`, the build
-statistics, **the probes** and the memory ids that went in. That is what makes a bake
-auditable after the fact: you can see which memories it contains, which held-out
-phrasings it was scored on, and the exact configuration that produced it.
+`engram.json` records the bake id, the base model id, the engine, the full
+configuration, the build statistics, **the probes** and the memory ids that went in.
+That is what makes a bake auditable after the fact: you can see which memories it
+contains, which held-out phrasings it was scored on, and the exact configuration that
+produced it.
+
+An addressed bake's directory holds `memory.pt` (the Fisher spaces, the cell codes and
+the recorded value trajectories) plus `memory.json` (the gate report) instead of PEFT
+files. The row's `adapter_path` still means "where this bake's artifact lives", so
+`load_bake()` can hand either shape to `answer`/`measure` without the caller caring.
 
 Bake ids are `time.strftime("%Y%m%d-%H%M%S")`, so directories sort chronologically.
 
@@ -172,10 +200,16 @@ invalidated when the answering weights change — that is, on bake completion an
 **Progress is fan-out, not polling.** `bake(on_progress=cb)` calls back many times; the
 job runner records the latest event on the job and forwards every event to whatever is
 subscribed to `/api/jobs/{id}/events`. Every event carries `stage` and `elapsed`. Stages
-in order: `loading`, `building`, `built`, `measuring_before`, `measured_before`,
-`training` (repeatedly, with `step`, `total_steps`, `epoch`, `epochs`, `lm_loss`, `kl`),
-`saved`, `measuring_after`, `measured_after`, `done` (carrying
-`BakeResult.summary()`).
+in order (the lora engine): `loading`, `building`, `built`, `measuring_before`,
+`measured_before`, `training` (repeatedly, with `step`, `total_steps`, `epoch`,
+`epochs`, `lm_loss`, `kl`), `saved`, `measuring_after`, `measured_after`, `done`
+(carrying `BakeResult.summary()`).
+
+The addressed engine replaces `training` with its own order: `built_addresses`,
+`measuring_addresses`, `calibrating_gate`, `calibrated`, `measuring_values`,
+`saved`, `measuring_after`, `measured_after`, `done` — plus `declined_cells` when a
+fact's question family could not be separated from the base model's own knowledge and
+was refused rather than stored wrong.
 
 **Bakes are not incremental.** Every bake retrains from scratch over the full memory set.
 Training only on new memories drifts the weights further from the base with each round

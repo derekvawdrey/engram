@@ -24,6 +24,15 @@ The resolution is a budget rather than a rule: every memory contributes its stat
 as one prose example, and its questions as many QA examples, so prose stays a small
 fraction of the mixture by construction. `build_examples` reports that fraction so it
 can be checked rather than assumed.
+
+That was the state of the recipe at station 35, and it left the second finding only
+half applied. Keeping a fact's prose means the fact is *present*; it does not mean the
+fact is ever put as a question, and what the model learns to answer is what it was
+asked. Station 53 closed the gap by synthesizing the missing question shapes — see
+`engram/widen.py` — and it is the largest single improvement in the research: FICT
+91.2% -> 99.2% and FACT 81.3% -> 100.0% with every hyperparameter unchanged. Widened
+examples are built here alongside the user's own, tagged `kind="widen"`, and can never
+displace a held-out probe.
 """
 
 from __future__ import annotations
@@ -33,6 +42,7 @@ from dataclasses import dataclass, field
 
 from .config import SYSTEM, TrainConfig
 from .paraphrase import paraphrases_for
+from .widen import question_key, widen
 
 IGNORE = -100
 
@@ -41,8 +51,9 @@ IGNORE = -100
 class Memory:
     """One thing the user wants the model to know.
 
-    `text` is the statement, always required — it is what a human reads back, and it
-    is the fallback training signal when no questions exist.
+    `text` is the statement, always required — it is what a human reads back, it is
+    trained as one prose example, and when `qa` is empty it is what `widen.prose_facts`
+    reads a question out of, so the fact is taught in an askable form at all.
 
     `qa` is a list of {"question", "answer"} the user supplied. Answers should be
     short: the model is trained to reply with a name, a number or a short phrase, and
@@ -103,7 +114,7 @@ def prose_example(tok, text: str, max_len: int, memory_id: str = "") -> Example 
 
 
 def build_examples(tok, memories: list[Memory], cfg: TrainConfig,
-                   generate=None) -> tuple[list[Example], list[dict], dict]:
+                   generate=None, draft=None) -> tuple[list[Example], list[dict], dict]:
     """Every training example for a bake, the held-out probes, and the statistics.
 
     Returns `(examples, probes, stats)`.
@@ -118,16 +129,23 @@ def build_examples(tok, memories: list[Memory], cfg: TrainConfig,
 
     `generate(prompts) -> list[str]` is optional; when supplied it tops up paraphrases
     the rule engine could not produce. Passing None keeps the build deterministic.
+
+    `draft(text) -> [{"question", "answer"}]` is optional and is used only by the widen
+    pass, to put a question to a prose memory whose sentence the rules did not parse.
     """
     examples: list[Example] = []
     probes: list[dict] = []
     per_memory: dict[str, dict] = {}
     n_missing_q = 0
     n_unprobed = 0
+    # Every question the optimizer will see, and every question it must not. The widen
+    # pass checks both before it adds anything.
+    trained_keys: set[frozenset] = set()
+    probe_keys: set[frozenset] = set()
 
     for mem in memories:
         pairs = mem.questions()
-        made = {"qa": 0, "paraphrase": 0, "prose": 0, "probes": 0}
+        made = {"qa": 0, "paraphrase": 0, "prose": 0, "widen": 0, "probes": 0}
 
         for pair in pairs:
             q, a = pair["question"].strip(), pair["answer"].strip()
@@ -135,6 +153,7 @@ def build_examples(tok, memories: list[Memory], cfg: TrainConfig,
             if ex:
                 examples.append(ex)
                 made["qa"] += 1
+                trained_keys.add(question_key(q))
 
             # One extra phrasing beyond the training budget, reserved for evaluation.
             variants = paraphrases_for(
@@ -147,9 +166,12 @@ def build_examples(tok, memories: list[Memory], cfg: TrainConfig,
                 if ex:
                     examples.append(ex)
                     made["paraphrase"] += 1
+                    trained_keys.add(question_key(variant))
             if held_out:
                 probes.append({"memory_id": mem.id, "question": held_out,
-                               "answer": a, "trained_question": q})
+                               "answer": a, "trained_question": q,
+                               "source": "user", "family": ""})
+                probe_keys.add(question_key(held_out))
                 made["probes"] += 1
             else:
                 # No spare phrasing survived validation. Say so rather than quietly
@@ -166,8 +188,11 @@ def build_examples(tok, memories: list[Memory], cfg: TrainConfig,
 
         per_memory[mem.id] = made
 
+    widened = _widen_pass(tok, memories, cfg, examples, probes, per_memory,
+                          trained_keys, probe_keys, generate=generate, draft=draft)
+
     kinds = {k: sum(1 for e in examples if e.kind == k)
-             for k in ("qa", "paraphrase", "prose")}
+             for k in ("qa", "paraphrase", "prose", "widen")}
     total = max(1, len(examples))
     stats = {
         "n_memories": len(memories),
@@ -177,9 +202,79 @@ def build_examples(tok, memories: list[Memory], cfg: TrainConfig,
         "memories_without_questions": n_missing_q,
         "questions_without_a_held_out_probe": n_unprobed,
         "n_probes": len(probes),
+        "widen": widened,
         "per_memory": per_memory,
     }
     return examples, probes, stats
+
+
+def _widen_pass(tok, memories: list[Memory], cfg: TrainConfig,
+                examples: list[Example], probes: list[dict],
+                per_memory: dict[str, dict], trained_keys: set,
+                probe_keys: set, generate=None, draft=None) -> dict:
+    """Teach each recoverable fact in the shape it will be asked. Station 53.
+
+    Appends to `examples` and `probes` in place and returns what it did. A widened fact
+    is spent exactly like a user's question — several phrasings trained, the last one
+    held back and scored — with one asymmetry: a widened phrasing that collides with a
+    probe is dropped rather than trained. The probe is what the recall number *means*,
+    so when the two conflict the synthetic example is the one that gives way.
+    """
+    report = {"facts": 0, "by_family": {}, "probes": 0, "memories": 0,
+              "dropped_probe_collisions": 0}
+    if not cfg.widen:
+        return report
+
+    touched: set[str] = set()
+    for fact in widen(memories, cfg.widen_families, draft=draft):
+        questions = list(fact.questions)
+        if len(questions) == 1:
+            # A drafted fact arrives with a single phrasing. One phrasing can be
+            # satisfied by memorizing a sentence, and there is nothing left to score it
+            # with, so it gets the same treatment as a user's lone question.
+            questions += paraphrases_for(questions[0], fact.answer, 1,
+                                         generate=generate)
+        held_out = questions.pop() if len(questions) >= 2 else None
+        if held_out is not None and (question_key(held_out) in probe_keys
+                                     or question_key(held_out) in trained_keys):
+            held_out = None
+
+        trained_any = False
+        for question in questions:
+            key = question_key(question)
+            if key in probe_keys:
+                report["dropped_probe_collisions"] += 1
+                continue
+            if key in trained_keys:
+                continue                   # already taught, by the user or another fact
+            ex = qa_example(tok, question, fact.answer, cfg.max_len, "widen",
+                            fact.memory_id)
+            if not ex:
+                continue
+            examples.append(ex)
+            trained_keys.add(key)
+            trained_any = True
+            per_memory.setdefault(fact.memory_id, {})
+            per_memory[fact.memory_id]["widen"] = (
+                per_memory[fact.memory_id].get("widen", 0) + 1)
+
+        if not trained_any:
+            continue
+        report["facts"] += 1
+        report["by_family"][fact.family] = report["by_family"].get(fact.family, 0) + 1
+        touched.add(fact.memory_id)
+
+        if held_out:
+            probes.append({"memory_id": fact.memory_id, "question": held_out,
+                           "answer": fact.answer, "trained_question": questions[0],
+                           "source": "widen", "family": fact.family})
+            probe_keys.add(question_key(held_out))
+            report["probes"] += 1
+            per_memory[fact.memory_id]["probes"] = (
+                per_memory[fact.memory_id].get("probes", 0) + 1)
+
+    report["memories"] = len(touched)
+    return report
 
 
 def batches(examples: list[Example], batch_size: int, seed: int = 0):

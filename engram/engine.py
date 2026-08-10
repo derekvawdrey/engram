@@ -59,6 +59,20 @@ def load_with_adapter(adapter_path: str | Path, model_id: str = BASE_MODEL,
     return model, tok
 
 
+def load_bake(bake: dict):
+    """The recall-time model for a bake row, whichever engine made the artifact.
+
+    A lora bake is merged into the base weights; an addressed bake is a memory
+    grafted onto the frozen base. Both can be handed to `answer` and `measure`
+    unchanged, which is why the two engines share the BakeResult shape.
+    """
+    if (bake.get("config") or {}).get("engine") == "addressed":
+        from . import address
+
+        return address.load(bake.get("adapter_path", ""))
+    return load_with_adapter(bake.get("adapter_path", ""))
+
+
 def assert_closed_book(prompts: list[str], memory_texts: list[str]) -> str:
     """Fail if any stored memory's wording appears in a prompt. Returns a digest.
 
@@ -176,6 +190,22 @@ def perplexity(model, tok, texts: list[str] | None = None,
     return float(torch.exp(torch.tensor(total_nll / max(total_tok, 1))))
 
 
+def _by_source(probes: list[dict], hits: list[bool]) -> dict:
+    """Recall split into the questions the user wrote and the ones Engram added.
+
+    Widened probes (`examples._widen_pass`) test directions nobody typed, which is the
+    entire point of them — but it means a single recall number is now an average over
+    two different things. Reporting them apart keeps the headline honest in both
+    directions: a bake cannot look better because synthesized questions are easy, and a
+    bake whose user-written recall is fine is not marked down for a clumsy inverse.
+    """
+    groups: dict[str, list[bool]] = {}
+    for probe, ok in zip(probes, hits):
+        groups.setdefault(probe.get("source") or "user", []).append(bool(ok))
+    return {name: {"n": len(oks), "recall": sum(oks) / len(oks)}
+            for name, oks in sorted(groups.items())}
+
+
 @torch.no_grad()
 def measure(model, tok, probes: list[dict], memory_texts: list[str] | None = None,
             dev: str | None = None) -> dict:
@@ -196,9 +226,11 @@ def measure(model, tok, probes: list[dict], memory_texts: list[str] | None = Non
             {**p, "prediction": pred, "correct": bool(ok)}
             for p, pred, ok in zip(probes, preds, hits)
         ]
+        result["recall_by_source"] = _by_source(probes, hits)
     else:
         result["recall"] = None
         result["recall_detail"] = []
+        result["recall_by_source"] = {}
 
     rpreds = answer(model, tok, [p["question"] for p in RETENTION_PROBES], dev=dev)
     rhits = [is_correct(pred, p["answer"]) for pred, p in zip(rpreds, RETENTION_PROBES)]

@@ -264,7 +264,7 @@ const state = {
 
   health: null,
   config: null,              // server defaults for TrainConfig
-  overrides: {},             // user's advanced-settings deltas
+  overrides: {},             // user's deltas: the chosen engine plus advanced settings
 
   memories: [],
   memoriesLoading: true,
@@ -384,7 +384,16 @@ function probeTable(rows, { expectedLabel = 'Expected' } = {}) {
     for (const r of rows) {
       if (onlyMisses && r.correct) continue;
       body.append(h('tr', { dataset: { correct: String(!!r.correct) } },
-        h('td', { text: r.question || '' }),
+        h('td', {},
+          r.question || '',
+          // A widened probe asks a direction Engram synthesized rather than one the
+          // user wrote (see engram/widen.py). Marked, because "the model knows the
+          // fact both ways round" and "the model answers what you asked" are different
+          // claims and the table would otherwise blur them.
+          r.source === 'widen'
+            ? h('span', { class: 'muted', title: `synthesized: ${r.family} direction`,
+                          text: `  · ${r.family}` })
+            : null),
         h('td', { text: r.answer || '' }),
         h('td', { class: 'said', text: (r.prediction || '').trim() || '(nothing)' }),
         h('td', {}, h('span', { class: `verdict ${r.correct ? 'verdict--ok' : 'verdict--no'}` },
@@ -437,8 +446,10 @@ function resultCard(summary, { detail = null, title = 'What this bake cost', com
   );
 
   const facts = h('div', { class: 'result__facts' },
+    h('span', {}, 'Engine ', h('b', { text: engineName(summary.engine) })),
     h('span', {}, 'Memories ', h('b', { text: String(summary.memories ?? '—') })),
-    h('span', {}, 'Training examples ', h('b', { text: String(summary.examples ?? '—') })),
+    h('span', {}, summary.engine === 'addressed' ? 'Cells ' : 'Training examples ',
+      h('b', { text: String(summary.examples ?? '—') })),
     h('span', {}, 'Wall clock ', h('b', { text: secs(summary.seconds) })),
     h('span', {}, 'Bake ', h('b', { class: 'mono', text: summary.bake_id || '—' })),
   );
@@ -1027,6 +1038,19 @@ STAGES.forEach((s, i) => {
   if (s.settle) STAGE_INDEX.set(s.settle, i);
 });
 
+/* The addressed engine walks a different set of stages than the lora loop.
+ * They have no step in `STAGES` (except the shared load/measure/save ones) so
+ * they only drive the stage line and the message, never a bar that implies an
+ * optimizer step count that does not exist. */
+const EXTRA_STAGE_LABEL = {
+  built_addresses: 'Planning the addressed store',
+  measuring_addresses: 'Measuring address states',
+  calibrating_gate: 'Calibrating the gate',
+  calibrated: 'Gate calibrated',
+  measuring_values: 'Recording answer trajectories',
+  declined_cells: 'Declining facts that would collide with the model’s own knowledge',
+};
+
 function renderBakeAction() {
   const slot = $('#bake-action-slot');
   if (state.online === false) { fill(slot, offlineBox(() => loadAll())); return; }
@@ -1068,6 +1092,70 @@ function renderBakeAction() {
   renderTabCounts();
 }
 
+/* ── bake configuration ─────────────────────────────────────────────────
+   The engine is a whole-model choice and sits above the advanced settings:
+   it decides *where* the memory is written — into the weights (lora) or into
+   an address-decoded bank grafted onto the frozen model (addressed). */
+
+const ENGINES = [
+  {
+    key: 'lora', name: 'LoRA fine-tune',
+    blurb: 'The research recipe: a rank-32 adapter trained over your memories with a KL ' +
+           'anchor on neutral prose, then merged into the weights. A fact lives in the ' +
+           'tensors themselves.',
+    note: 'A real training run — tens of seconds to minutes on one GPU. The recipe ' +
+          'regularises, so perplexity usually comes out better than the base model’s.',
+  },
+  {
+    key: 'addressed', name: 'Addressed memory',
+    blurb: 'No gradient anywhere. The bake measures the frozen model’s own hidden states, ' +
+           'fits a decoder and a per-fact gate, and records each answer as the state ' +
+           'trajectory that decodes to it. Answering splices a lookup onto one layer.',
+    note: 'Seconds, not minutes, and O(1) to add facts later. The weights are never ' +
+          'touched, so retention and perplexity stay exactly the base model’s. Facts whose ' +
+          'question family the model already answers are declined rather than stored wrong.',
+  },
+];
+
+function currentEngine() {
+  return state.overrides.engine ?? state.config?.engine ?? 'lora';
+}
+
+const engineName = (e) =>
+  (ENGINES.find((x) => x.key === e) || {}).name
+  || (e ? e.slice(0, 1).toUpperCase() + e.slice(1) : 'LoRA fine-tune');
+
+function renderEngineChooser(slot) {
+  const value = currentEngine();
+  const options = ENGINES.map((e) => {
+    const on = value === e.key;
+    return h('label', { class: 'engine-opt' + (on ? ' engine-opt--on' : '') },
+      h('input', {
+        type: 'radio', name: 'engine', value: e.key, checked: on,
+        onChange: () => {
+          state.overrides.engine = e.key;
+          renderBakeConfig();
+        },
+      }),
+      h('span', { class: 'engine-opt__body' },
+        h('span', { class: 'engine-opt__head' },
+          h('b', { text: e.name }),
+          h('span', { class: 'hint' }, on ? 'selected' : '')),
+        h('span', { class: 'engine-opt__blurb', text: e.blurb }),
+        h('span', { class: 'engine-opt__note' }, icon('chip', 12), e.note),
+      ));
+  });
+
+  fill(slot, h('div', { class: 'card', style: 'margin-bottom:12px' },
+    h('h3', { class: 'card__title' }, 'How the bake writes the memory'),
+    h('p', { class: 'hint', style: 'margin:-2px 0 12px' },
+      'Both engines answer closed book and are scored the same way: recall on held-out ' +
+      'phrasings, retention and perplexity before and after. The difference is where the ' +
+      'memory lives and what a bake costs. The chosen engine is recorded on the bake row.'),
+    h('div', { class: 'engine-grid' }, options),
+  ));
+}
+
 /* ── advanced settings ────────────────────────────────────────────────── */
 
 const TUNABLES = [
@@ -1079,6 +1167,12 @@ const TUNABLES = [
     key: 'paraphrases_per_fact', label: 'Phrasings per fact', min: 1, max: 12, step: 1,
     hint: 'How many ways each question is asked during training. More phrasings beat more epochs: the ' +
           'association becomes cheaper to learn than the sentence.',
+  },
+  {
+    key: 'widen', label: 'Teach untaught directions', type: 'bool',
+    hint: 'Writes the question shapes your memories do not contain: a memory with no Q&A gets one, ' +
+          'and a fact taught one way round is also taught the other. In the research this took recall ' +
+          'on invented facts from 91.2% to 99.2% with no other change. Off reproduces the older recipe.',
   },
   {
     key: 'anchor_weight', label: 'Anchor weight', min: 0, max: 50, step: 0.5,
@@ -1097,6 +1191,7 @@ function renderBakeConfig() {
   if (state.online === false) { slot.replaceChildren(); return; }
 
   const defaults = state.config || {};
+  const engineCard = h('div', { id: 'engine-chooser-slot' });
   const warnSlot = h('div', {});
 
   const checkWarning = () => {
@@ -1118,17 +1213,25 @@ function renderBakeConfig() {
 
   const fields = TUNABLES.map((t) => {
     const value = state.overrides[t.key] ?? defaults[t.key];
-    const input = h('input', {
-      class: 'input input--sm', type: 'number',
-      min: t.min, max: t.max, step: t.step,
-      value: value === undefined ? '' : String(value),
-      onInput: (e) => {
-        const raw = e.target.value;
-        if (raw === '') delete state.overrides[t.key];
-        else state.overrides[t.key] = Number(raw);
-        checkWarning();
-      },
-    });
+    const input = t.type === 'bool'
+      ? h('input', {
+          type: 'checkbox', checked: value !== false,
+          onChange: (e) => {
+            state.overrides[t.key] = e.target.checked;
+            checkWarning();
+          },
+        })
+      : h('input', {
+          class: 'input input--sm', type: 'number',
+          min: t.min, max: t.max, step: t.step,
+          value: value === undefined ? '' : String(value),
+          onInput: (e) => {
+            const raw = e.target.value;
+            if (raw === '') delete state.overrides[t.key];
+            else state.overrides[t.key] = Number(raw);
+            checkWarning();
+          },
+        });
     return h('label', { class: 'field', style: 'margin-top:0' },
       h('span', { class: 'field__label' }, t.label,
         t.danger ? h('span', { class: 'chip chip--warn', style: 'margin-left:8px' }, 'load-bearing') : null),
@@ -1152,21 +1255,36 @@ function renderBakeConfig() {
       : h('p', { class: 'hint' }, 'Server defaults are not loaded, so the bake will use whatever the server considers default.'),
   );
 
-  fill(slot, h('details', { class: 'card disclose' },
-    h('summary', {}, 'Advanced settings'),
-    body,
-  ));
+  renderEngineChooser(engineCard);
+  fill(slot,
+    engineCard,
+    h('details', { class: 'card disclose' },
+      h('summary', {}, 'Advanced settings'),
+      body,
+    ),
+  );
   checkWarning();
 }
 
 /** Only the values the user actually changed, so the server's defaults stand
- *  for everything else and the run stays reproducible from its config field. */
+ *  for everything else and the run stays reproducible from its config field.
+ *  Values are compared by their string form so a missing-override (engine =
+ *  "lora" when the server default is "lora") is not sent as a spurious delta. */
 function configOverrides() {
   const defaults = state.config || {};
   const out = {};
   for (const [k, v] of Object.entries(state.overrides)) {
     if (Number.isNaN(v)) continue;
-    if (defaults[k] !== undefined && Number(defaults[k]) === Number(v)) continue;
+    const d = defaults[k];
+    if (d !== undefined) {
+      // Numbers compare numerically so 10 vs 10.0 is not a delta; strings (the
+      // engine choice) compare by value so the default engine is not sent back.
+      if (typeof d === 'number' || typeof v === 'number') {
+        if (Number(d) === Number(v)) continue;
+      } else if (String(d) === String(v)) {
+        continue;
+      }
+    }
     out[k] = v;
   }
   return Object.keys(out).length ? out : null;
@@ -1235,6 +1353,7 @@ function createProgressView() {
     if (typeof ev.elapsed === 'number') { elapsed = ev.elapsed; elapsedAt = performance.now(); }
     const known = STAGES[STAGE_INDEX.get(ev.stage) ?? -1];
     if (known) stageLine.textContent = known.label;
+    else if (EXTRA_STAGE_LABEL[ev.stage]) stageLine.textContent = EXTRA_STAGE_LABEL[ev.stage];
     if (ev.message) messageEl.textContent = ev.message;
     markStages(ev.stage);
 
@@ -1606,6 +1725,10 @@ function bakeRow(bake) {
   const row = h('details', { class: 'card bake-row' },
     h('summary', {},
       h('span', { class: 'bake-row__id', text: bake.bake_id }),
+      bake.engine
+        ? h('span', { class: 'chip chip--engine', title: `${engineName(bake.engine)} bake` },
+            icon('layers', 11), engineName(bake.engine))
+        : null,
       bake.active
         ? h('span', { class: 'chip chip--good' }, icon('star', 12), 'active')
         : null,

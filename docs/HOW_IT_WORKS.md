@@ -5,12 +5,13 @@ names the function that does it. The argument for *why* the pipeline is shaped t
 is in [`WHY_IT_WORKS.md`](WHY_IT_WORKS.md); this document assumes you accept the
 conclusion and want to see it implemented.
 
-The core package is six modules and nothing else touches the recipe:
+The core package is seven modules and nothing else touches the recipe:
 
 | module | responsibility |
 |---|---|
 | `engram/config.py` | `TrainConfig`, the system prompt, paths |
 | `engram/paraphrase.py` | alternative phrasings, and the validator that rejects bad ones |
+| `engram/widen.py` | the question shapes your memories do not contain |
 | `engram/examples.py` | `Memory` → tokenised training examples + held-out probes |
 | `engram/anchors.py` | the prose the retention term is computed on, and the evaluation sets |
 | `engram/trainer.py` | the LoRA loop, the KL anchor, the merge, the report |
@@ -27,8 +28,9 @@ Memory(
 )
 ```
 
-`text` is always required — it is what a human reads back, and it is the fallback
-training signal when no questions exist. `qa` is what actually gets taught. Answers
+`text` is always required — it is what a human reads back, it is trained as one prose
+example, and when there are no questions it is also what `widen` writes a question from
+(step 3). `qa` is what gets taught most directly. Answers
 should be short: the model is trained to reply with a name, a number or a short phrase,
 and a paragraph-long answer teaches it to produce paragraphs.
 
@@ -131,6 +133,47 @@ each), so prose stays a small fraction of the mixture by construction.
 `stats["prose_fraction"]` reports the resulting number so it can be checked rather than
 assumed.
 
+### The widened examples
+
+Keeping the prose means the fact is *present*. It does not mean the fact is ever put as a
+question, and what the model learns to answer is what it was asked — which is why the
+research's prose-only topics sat at 0.75 and 0.90 while every topic with a question form
+sat at 1.00. Station 53 closed that gap, and `examples._widen_pass` is where it happens.
+
+It runs **after** every user question has been spent, so the held-out probes already
+exist and a synthesized phrasing can be checked against them. `widen.widen()` returns
+`WidenFact(memory_id, family, answer, questions)` for three families:
+
+| family | the hole | example |
+|---|---|---|
+| `prose` | a memory with no Q&A at all is trained as a sentence and never as a question | `"The capital of Belarus is Minsk."` → *"What is the capital of Belarus?"* → `Minsk` |
+| `inverse` | a pair teaches (subject, relation) → value; the question you ask later may supply the value | *"What is the three-letter code of alanine?"* → `Ala` gives *"Ala is the three-letter code of what?"* → `alanine` |
+| `bridge` | a memory is a fact row, and a question may identify the row by a different column | a memory with an owner and a retry limit gives *"For the owner Priya, what is the retry limit?"* → `9` |
+
+Each fact arrives with several phrasings and is spent exactly like a user's question:
+the leading ones are trained as `kind="widen"` examples, the last is held back as a
+probe. The `prose` family fires only for a memory with no questions at all — a memory
+that already has a pair is being taught as a question by definition.
+
+Three guards, and they are the whole difference between this and corruption:
+
+* **`widen.invertible_answers`** — an inverse is emitted only when its answer identifies
+  exactly one memory. The research inverted bijective columns of a generated table;
+  *"whose retry limit is 5?"* is false the moment two services answer to it, and unlike a
+  bad paraphrase it trains cleanly and answers confidently, so nothing downstream catches
+  it.
+* **`widen.grounded`** — a pair drafted by the model (the fallback when the prose rules
+  cannot parse a sentence) is trained only if its answer actually appears in the
+  statement. A small model asked to write questions about a sentence will sometimes
+  answer from its own knowledge instead, and that is not a weak example but a false one.
+* **the probe check** — a synthesized phrasing whose `widen.question_key` matches a
+  held-out probe is dropped and counted in `stats["widen"]["dropped_probe_collisions"]`,
+  never trained. Station 53 aborts the build on that collision; here the synthetic
+  example gives way, because the probe is what the recall number means.
+
+Set `TrainConfig.widen = False` to get the station 35 mixture back exactly, or
+`widen_families` to enable them one at a time.
+
 ### The held-out probe
 
 `build_examples` asks for `cfg.paraphrases_per_fact + 1` phrasings and then:
@@ -140,7 +183,11 @@ held_out = variants.pop() if len(variants) > cfg.paraphrases_per_fact else None
 ```
 
 **That last phrasing is never seen by the optimizer.** It becomes the probe the bake is
-scored on, carried in `probes` as `{memory_id, question, answer, trained_question}`.
+scored on, carried in `probes` as
+`{memory_id, question, answer, trained_question, source, family}`. `source` is `"user"`
+here and `"widen"` for a probe drawn from a synthesized fact; `measure` splits recall on
+it (`recall_by_source`) so a single number is never an unlabelled average over questions
+the user wrote and questions Engram wrote.
 
 This is not decoration. Asking the model the exact sentence it was trained on measures
 memorisation, and memorisation is available to every method including the ones that
@@ -281,7 +328,14 @@ trusting the average.
 
 `BakeResult.summary()` gives recall, retention and perplexity **before and after**, plus
 example counts and wall-clock seconds. `before` and `after` also carry
-`recall_detail` and `retention_detail`, item by item.
+`recall_detail` and `retention_detail`, item by item, and `recall_by_source` — recall
+split into the questions you wrote and the shapes widening added. Those are two different
+claims ("the model answers what you asked" and "the model knows the fact both ways
+round") and the split keeps a single number from standing in for both.
+
+`stats["widen"]` reports what the widen pass did: `facts`, `by_family`, `probes`,
+`memories`, and `dropped_probe_collisions` — the synthesized phrasings that were refused
+because they matched a held-out probe.
 
 Reading only the aggregate is how the research missed a real regression: in the headline
 run one retention topic fell from 0.44 to 0.06 while the aggregate rose 13.1pp. Open the
@@ -302,6 +356,7 @@ From `config.TrainConfig`:
 | `lr`, `epochs`, `batch_size`, `max_len` | 1e-4, 2, 8, 512 | safe to tune |
 | `targets` | attention + FFN projections | safe, but narrowing it reduces capacity |
 | `paraphrases_per_fact` | 4 | load-bearing |
+| `widen`, `widen_families` | True, all three | load-bearing (+8pp FICT, +18.7pp FACT) |
 | `anchor_weight`, `anchor_every`, `anchor_batch_size` | 10.0, 2, 4 | load-bearing |
 | `anchor_prose_frac` | **1.0** | load-bearing, and a cliff |
 | `seed` | 0 | safe |

@@ -51,10 +51,19 @@ class BakeResult:
         b, a = self.before, self.after
         return {
             "bake_id": self.bake_id,
+            # Which mechanism wrote this bake. Lora bakes record the recipe's
+            # TrainConfig with its `engine`; addressed bakes record their own
+            # config. Missing engine means a bake made before the field existed.
+            "engine": (self.config or {}).get("engine") or "lora",
             "memories": self.stats.get("n_memories"),
-            "examples": self.stats.get("n_examples"),
+            # The addressed engine holds cells rather than training examples; the
+            # leaderboard column reads whichever the bake actually produced.
+            "examples": self.stats.get("n_examples") or self.stats.get("n_cells"),
             "recall": a.get("recall"),
             "recall_before": b.get("recall"),
+            # Split into the questions the user wrote and the shapes widening added, so
+            # the headline can never be read as more (or less) than it is.
+            "recall_by_source": a.get("recall_by_source") or {},
             "retention": a.get("retention"),
             "retention_before": b.get("retention"),
             "perplexity": a.get("perplexity"),
@@ -194,6 +203,16 @@ def bake(memories: list[Memory], cfg: TrainConfig | None = None,
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     cfg = cfg or TrainConfig()
+    if cfg.engine == "addressed":
+        # The other engine: an address-decoded memory bank that never touches the
+        # weights. It shares the BakeResult contract, the store, the jobs runner
+        # and the measurement below, so nothing downstream needs to know which
+        # mechanism wrote the artifact. Returns the same BakeResult shape.
+        from . import address
+
+        return address.bake(memories, cfg, model_id=model_id, on_progress=on_progress,
+                            bake_id=bake_id,
+                            use_model_paraphrases=use_model_paraphrases)
     ensure_dirs()
     bake_id = bake_id or time.strftime("%Y%m%d-%H%M%S")
     dev = device()
@@ -216,19 +235,36 @@ def bake(memories: list[Memory], cfg: TrainConfig | None = None,
     # A generator that uses the *untouched* model to top up paraphrases. Done before
     # any adapter exists, so the rewrites cannot be contaminated by half-learned facts.
     generate = None
+    draft = None
     if use_model_paraphrases:
         from .engine import answer as _answer
+        from .widen import suggest_qa
 
         def generate(prompts: list[str]) -> list[str]:
             return _answer(model, tok, prompts, max_new_tokens=48, dev=dev)
 
+        # Drafts a question for a prose memory the widen rules could not parse. Unlike
+        # `generate`, this one is shown the memory text, which is why it does not go
+        # through `engine.answer` — that path asserts the closed book and would refuse.
+        # Nothing it produces is measured; it is training data being written.
+        def draft(text: str) -> list[dict]:
+            return suggest_qa(model, tok, text)
+
     emit("building", message="building training examples")
-    examples, probes, stats = build_examples(tok, memories, cfg, generate=generate)
+    examples, probes, stats = build_examples(tok, memories, cfg, generate=generate,
+                                             draft=draft)
     if not examples:
         raise ValueError("no training examples — add a memory with text or a Q&A pair")
     emit("built", **{k: v for k, v in stats.items() if k != "per_memory"})
 
-    n_qa = stats["by_kind"]["qa"] + stats["by_kind"]["paraphrase"]
+    # Every question-shaped example built from the user's memories, widened ones
+    # included. Leaving `widen` out of this count was measured to cost 12.5pp of
+    # retention on an eight-memory store: the widened examples are more of exactly the
+    # signal replay exists to balance ("when asked a question, the answer is one of
+    # these things"), so adding them without adding replay tilts the mixture back
+    # towards the failure `replay_ratio` was introduced to prevent.
+    n_qa = (stats["by_kind"]["qa"] + stats["by_kind"]["paraphrase"]
+            + stats["by_kind"]["widen"])
     replay = build_replay_examples(model, tok, cfg, n_qa, dev, emit=emit)
     if replay:
         examples = examples + replay

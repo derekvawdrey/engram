@@ -1,14 +1,15 @@
 # Internal build contract
 
 Working document for parallel development. The HTTP surface and data shapes below are
-fixed; the core package (`config`, `anchors`, `paraphrase`, `examples`, `engine`,
-`trainer`) is already written and must not be edited by backend or frontend work.
+fixed; the core package (`config`, `anchors`, `paraphrase`, `widen`, `examples`,
+`engine`, `trainer`) is already written and must not be edited by backend or frontend
+work.
 
 ## File ownership
 
 | Area | Files | Owner |
 |---|---|---|
-| Research core | `engram/{config,anchors,paraphrase,examples,engine,trainer}.py` | fixed, do not edit |
+| Research core | `engram/{config,anchors,paraphrase,widen,examples,engine,trainer}.py` | fixed, do not edit |
 | Backend | `engram/{store,jobs,api,cli}.py`, `tests/test_store.py`, `tests/test_api.py` | backend |
 | Frontend | `web/**` | frontend |
 | Docs | `README.md`, `docs/**`, `CONTRIBUTING.md` | docs |
@@ -18,11 +19,18 @@ fixed; the core package (`config`, `anchors`, `paraphrase`, `examples`, `engine`
 ```python
 from engram.config  import TrainConfig, SYSTEM, BASE_MODEL, DB_PATH, ADAPTER_DIR, ensure_dirs
 from engram.examples import Memory, build_examples          # (tok, memories, cfg) -> (examples, probes, stats)
+from engram.widen    import widen, suggest_qa               # direction-complete QA; api re-exports suggest_qa
 from engram.trainer  import bake, BakeResult                # bake(memories, cfg, on_progress=cb) -> BakeResult
 from engram.engine   import load_base, load_with_adapter, answer, measure, is_correct, ClosedBookViolation
 
 Memory(id: str, text: str, qa: list[dict], tags: list[str])   # qa item: {question, answer, variants?}
 BakeResult(bake_id, adapter_path, config, stats, before, after, seconds).summary() -> dict
+
+# `trainer.bake` dispatches on `TrainConfig.engine`:
+#   engine == "lora"      -> the adapter recipe below (unchanged)
+#   engine == "addressed" -> engram.address.bake, a memory.pt artefact; same BakeResult.
+# `engine.load_bake(bake)` returns the recall-time model for either shape, so
+# `load_with_adapter` and `address.load` stay behind one seam.
 ```
 
 `bake(..., on_progress=cb)` calls `cb(event: dict)` many times. Every event has
@@ -30,6 +38,14 @@ BakeResult(bake_id, adapter_path, config, stats, before, after, seconds).summary
 `measuring_before`, `measured_before`, `training` (repeatedly, with `step`,
 `total_steps`, `epoch`, `epochs`, `lm_loss`, `kl`), `saved`, `measuring_after`,
 `measured_after`, `done` (carries `BakeResult.summary()`).
+
+For an addressed bake (`config.engine == "addressed"`) the `training` stage is replaced
+by: `built_addresses`, `measuring_addresses`, `calibrating_gate`, `calibrated`,
+`measuring_values`, `saved`, `measuring_before`, `measured_before`, `measuring_after`,
+`measured_after`, `done`; `declined_cells` is emitted when facts were refused rather
+than stored. A bake row's `config` carries `engine` (and `address` fields); its
+`stats` carries `n_cells`, `declined_cells` and `n_probes_declined`, plus the `address`
+gate report.
 
 Baking loads a 1.2B model onto the GPU. **Only one bake may run at a time** — the job
 runner must serialize, and `POST /api/bake` while one is running returns `409`.
@@ -73,7 +89,20 @@ All JSON. Errors are `{"error": "message"}` with a 4xx/5xx status.
 { "bake_id": "20260808-090500", "memories": 12, "examples": 74,
   "recall": 0.91, "recall_before": 0.0, "retention": 0.83, "retention_before": 0.83,
   "perplexity": 21.4, "perplexity_before": 22.9, "seconds": 96.2,
+  // recall split by where the probe came from; "widen" probes ask a direction the
+  // user did not write. Absent sources simply do not appear.
+  "recall_by_source": { "user": { "n": 12, "recall": 1.0 },
+                        "widen": { "n": 9, "recall": 0.78 } },
   "active": true, "created_at": "..." }
+
+// probe, as carried in stats and in before/after recall_detail
+{ "memory_id": "m_ab12", "question": "...", "answer": "6543",
+  "trained_question": "...", "source": "user",   // "user" | "widen"
+  "family": "" }                                  // "" | "prose" | "inverse" | "bridge"
+
+// stats.widen
+{ "facts": 6, "by_family": { "prose": 2, "inverse": 3, "bridge": 1 },
+  "probes": 6, "memories": 4, "dropped_probe_collisions": 0 }
 ```
 
 ## Behaviour the UI depends on

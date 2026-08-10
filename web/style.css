@@ -615,3 +615,35 @@ table.probes tr[data-correct="false"] td { background: var(--bad-soft); }
 .faint { color: var(--text-faint); }
 .nowrap { white-space: nowrap; }
 .grow { flex: 1 1 auto; min-width: 0; }
+
+/* ── engine chooser ────────────────────────────────────────────────────── */
+
+.engine-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.engine-opt {
+  position: relative; display: flex; gap: 10px; cursor: pointer;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 12px 14px; background: var(--surface-2); transition: border-color .12s ease;
+}
+.engine-opt:hover { border-color: var(--border-strong); }
+.engine-opt--on {
+  border-color: var(--accent-line); background: var(--accent-soft);
+}
+.engine-opt input {
+  margin-top: 3px; accent-color: var(--accent); flex: none;
+}
+.engine-opt__body { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.engine-opt__head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.engine-opt__blurb { font-size: .82rem; color: var(--text-muted); }
+.engine-opt__note {
+  display: flex; gap: 6px; align-items: flex-start; font-size: .76rem;
+  color: var(--text-faint);
+}
+.engine-opt__note .icon { width: 13px; height: 13px; margin-top: 1px; flex: none; }
+
+.chip--engine {
+  background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent);
+}

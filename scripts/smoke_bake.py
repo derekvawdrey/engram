@@ -61,10 +61,13 @@ def main() -> int:
     ap.add_argument("--anchor-prose-frac", type=float, default=1.0,
                     help="lower this to reproduce the collapse described in the docs")
     ap.add_argument("--no-model-paraphrases", action="store_true")
+    ap.add_argument("--no-widen", action="store_true",
+                    help="drop the direction-complete questions (the pre-station-53 recipe)")
     args = ap.parse_args()
 
     cfg = TrainConfig(epochs=args.epochs, paraphrases_per_fact=args.paraphrases,
-                      anchor_prose_frac=args.anchor_prose_frac)
+                      anchor_prose_frac=args.anchor_prose_frac,
+                      widen=not args.no_widen)
 
     last = {"step": 0}
 
@@ -103,6 +106,16 @@ def main() -> int:
             print(f"{label:<34}{x:>11.2f}{y:>12.2f}{d:>+10.2f}  {arrow}")
 
     row("recall (held-out phrasings)", "recall")
+    # Broken out because "answers the questions you wrote" and "knows the fact both ways
+    # round" are different claims, and one averaged number stands for neither.
+    by_source = a.get("recall_by_source") or {}
+    if len(by_source) > 1:
+        for source, after_d in sorted(by_source.items()):
+            before_d = (b.get("recall_by_source") or {}).get(source) or {}
+            before_recall = before_d.get("recall", 0.0)
+            label = f"  of which {source} ({after_d['n']})"
+            print(f"{label:<34}{before_recall:>11.1%}{after_d['recall']:>12.1%}"
+                  f"{after_d['recall'] - before_recall:>+10.1%}")
     row("retention (general knowledge)", "retention")
     row("perplexity (held-out prose)", "perplexity", pct=False, better="down")
     print("=" * 74)
@@ -110,12 +123,18 @@ def main() -> int:
           f"memories, {result.stats['total_steps']} steps, "
           f"{result.stats['trainable_params']/1e6:.1f}M trainable, "
           f"{time.time()-t0:.0f}s total")
+    w = result.stats.get("widen") or {}
+    if w.get("facts"):
+        print(f"widened: {w['facts']} facts in shapes not supplied "
+              f"({w['by_family']}), {w['probes']} extra probes, "
+              f"{w['dropped_probe_collisions']} dropped for colliding with a probe")
     print(f"adapter: {result.adapter_path}")
 
     print("\nwhat it was asked, and what it said:")
     for d in a.get("recall_detail", []):
         mark = "OK  " if d["correct"] else "MISS"
-        print(f"  {mark} {d['question']}")
+        tag = f" [{d['family']}]" if d.get("source") == "widen" else ""
+        print(f"  {mark} {d['question']}{tag}")
         print(f"       want {d['answer']!r}  got {d['prediction']!r}")
         print(f"       (trained on: {d['trained_question']!r})")
 

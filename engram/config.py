@@ -1,8 +1,13 @@
 """Configuration for Engram.
 
 The defaults here are not arbitrary. Every one of them is the setting that came out
-of the station 35 result described in `docs/WHY_IT_WORKS.md`, and the ones marked
+of the station 53 result described in `docs/WHY_IT_WORKS.md`, and the ones marked
 LOAD-BEARING are the ones that stop working if you change them.
+
+Station 53's hyperparameters are byte-identical to station 35's, which is the point of
+it: the 8pp of recall it added came from teaching facts in the shapes they get asked in,
+not from any setting below. That work is in `engram/widen.py`, and `widen` is the only
+knob here that came from it.
 """
 
 from __future__ import annotations
@@ -35,9 +40,18 @@ class TrainConfig:
     """Hyperparameters for a bake.
 
     Anything you can safely tune is marked as such. The rest reproduces the recipe
-    that scored 91.2% recall on invented facts with retention *above* the untouched
+    that scored 99.2% recall on invented facts with retention *above* the untouched
     model's, and moving it is how you lose that.
+
+    `engine` picks which mechanism the bake writes with. `"lora"` is the research
+    recipe below. `"addressed"` is a second, independent mechanism — the
+    address-decoded memory bank ported from PermMem's station 73 — that never touches
+    the weights at all and has its own hyperparameters, which live in
+    `engram/address.py` and are recorded next to the recipe's in the bake row.
     """
+
+    # --- which mechanism writes the memory ----------------------------------
+    engine: str = "lora"     # "lora" | "addressed"; the addressed buffer is read at bake
 
     # --- the adapter (safe to tune) ---------------------------------------
     rank: int = 32
@@ -72,6 +86,23 @@ class TrainConfig:
     # phrasing reached 54.5%, at the same number of optimizer steps.
     paraphrases_per_fact: int = 4
 
+    # --- LOAD-BEARING: the shapes a fact is taught in ---------------------
+    # Paraphrasing restates a question; it cannot turn one around, and it cannot invent
+    # a question for a memory that has none. Those two gaps are where the research lost
+    # most of the recall it was missing: facts stated only in prose scored 0.75 and 0.90
+    # against 1.00 for everything with a question form, and a fact taught in one
+    # direction was answered with the other direction's value every time.
+    #
+    # `widen` synthesizes the missing shapes from the memories themselves. Measured on
+    # the research benchmark, with no other change at all: FICT 91.2% -> 99.2%, FACT
+    # 81.3% -> 100.0%, retention 78.5% -> 81.3%, perplexity 44.82 -> 44.27. See
+    # `engram/widen.py`.
+    widen: bool = True
+    # Which holes to fill: "prose" (a memory with no questions), "inverse" (the
+    # untaught direction), "bridge" (the row reached through another of its columns).
+    # Mirrors the per-family switches on `permmem.secfeatures.augment`.
+    widen_families: tuple[str, ...] = ("prose", "inverse", "bridge")
+
     # --- LOAD-BEARING: replay -------------------------------------------
     # How many general-knowledge replay examples to mix in, as a multiple of the
     # question examples built from your memories. Their labels are the base model's
@@ -83,6 +114,10 @@ class TrainConfig:
     # recall 100%, and general knowledge collapsed — "Who wrote the play Hamlet?"
     # came back with an invented engineer's name. Prose anchors never saw it, because
     # perplexity improved the whole time.
+    #
+    # "Question examples" counts widened ones too. It has to: they are more of the same
+    # signal. Counting only the user's questions cost 12.5pp of retention on an
+    # eight-memory store, measured, and perplexity again improved throughout.
     replay_ratio: float = 2.0
     max_replay: int = 400
 
@@ -111,13 +146,15 @@ class TrainConfig:
     def to_dict(self) -> dict:
         d = asdict(self)
         d["targets"] = list(self.targets)
+        d["widen_families"] = list(self.widen_families)
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "TrainConfig":
         d = dict(d or {})
-        if "targets" in d:
-            d["targets"] = tuple(d["targets"])
+        for key in ("targets", "widen_families"):
+            if key in d:
+                d[key] = tuple(d[key])
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in d.items() if k in known})
 

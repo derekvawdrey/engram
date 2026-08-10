@@ -44,7 +44,9 @@ class FakeBakeResult:
         self.seconds = 12.5
 
     def summary(self) -> dict:
-        return {"bake_id": self.bake_id, "memories": 1, "examples": 6,
+        return {"bake_id": self.bake_id,
+                "engine": (self.config or {}).get("engine") or "lora",
+                "memories": 1, "examples": 6,
                 "recall": 1.0, "recall_before": 0.0,
                 "retention": 0.85, "retention_before": 0.83,
                 "perplexity": 21.4, "perplexity_before": 22.9, "seconds": 12.5}
@@ -184,6 +186,9 @@ def stub_bake(monkeypatch, gate: threading.Event | None = None,
         if fail:
             raise RuntimeError(fail)
         out = result or FakeBakeResult()
+        # The real engines put the config they were given on the result; the fake
+        # mirrors that so a bake record carries the engine that was requested.
+        out.config = cfg.to_dict() if hasattr(cfg, "to_dict") else dict(cfg or {})
         # The trainer emits this before anything is written to the store; the runner is
         # expected to hold it back until the bake is recorded and active.
         on_progress({"stage": "done", "elapsed": 0.2, **out.summary()})
@@ -225,6 +230,21 @@ def test_bake_records_activates_and_marks_memories(client, monkeypatch):
     assert health["dirty"] == 0
     assert health["baking"] is False
     assert client.get(f"/api/memories/{memory['id']}").json()["baked_in"] is True
+
+
+def test_bake_records_the_engine_that_was_requested(client, monkeypatch):
+    """The engine the UI picks must reach the trainer and come back on the bake
+    row, so History can say which engine answered without guessing."""
+    seen = stub_bake(monkeypatch)
+    client.post("/api/memories", json={"text": "a fact", "qa": [
+        {"question": "Which engine?", "answer": "addressed"}]})
+
+    job_id = client.post("/api/bake", json={"config": {"engine": "addressed"}}).json()["job_id"]
+    wait_for_job(client, job_id)
+
+    assert seen["cfg"].engine == "addressed"
+    bakes = client.get("/api/bakes").json()
+    assert bakes[0]["engine"] == "addressed"
 
 
 def test_bake_detail_carries_the_probe_level_results(client, monkeypatch):

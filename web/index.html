@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Engram — memory in the weights</title>
-<meta name="description" content="Engram writes facts into a language model's weights with a small LoRA fine-tune, and reports what each bake cost: recall, retention and held-out perplexity, before and after.">
+    <meta name="description" content="Engram writes facts into a language model — a small LoRA fine-tune or an addressed memory — and reports what each bake cost: recall, retention and held-out perplexity, before and after.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='20' height='20' rx='5' fill='%231f5f8b'/%3E%3Ccircle cx='12' cy='12' r='3.6' fill='white'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="./style.css">
 </head>
@@ -53,7 +53,8 @@
       <h2>Memories</h2>
       <p class="lede">
         Each memory is one thing you want the model to know. Nothing here is retrieved at
-        answer time — it is written into the weights the next time you bake.
+        answer time — the next bake writes it in, either into the weights (a LoRA fine-tune)
+        or into an addressed memory the model answers from.
       </p>
     </div>
 
@@ -76,9 +77,9 @@
     <div class="panel__head">
       <h2>Bake</h2>
       <p class="lede">
-        A bake retrains a fresh adapter over your whole memory set and measures the model
-        before and after. It takes tens of seconds to a few minutes, and only one can run
-        at a time.
+        A bake writes your whole memory set and measures the model before and after. The
+        engine below decides how it is written — a LoRA fine-tune into the weights, or the
+        addressed memory with no weights touched. Only one bake can run at a time.
       </p>
     </div>
 
@@ -137,9 +138,9 @@
 
 <footer class="footer wrap">
   <p>
-    Engram writes memories into a model with a small LoRA fine-tune and a KL anchor on
-    neutral prose, so recall goes up without the rest of the model drifting. Every bake
-    reports what it cost.
+    Engram writes memories into the model — a small LoRA fine-tune with a KL anchor, or
+    an addressed memory that never touches the weights — so recall goes up without the
+    rest of the model drifting or changing at all. Every bake reports what it cost.
   </p>
   <p class="footer__meta">
     <span id="footer-model" class="mono"></span>

@@ -36,18 +36,24 @@ pytest
 ```
 
 Most of the suite runs without a GPU and without downloading a model, and it should stay
-that way: `engram/paraphrase.py` is pure Python and `engram/store.py` must be importable
-without torch. Anything that calls `bake()` or `load_base()` needs the base model and a
+that way: `engram/paraphrase.py` and `engram/widen.py` are pure Python, and
+`engram/store.py` must be importable without torch. Anything that calls `bake()` or `load_base()` needs the base model and a
 GPU to be tolerable; keep it out of the default path.
 
-Two tests are worth more than their size suggests, so please do not weaken them:
+Four tests are worth more than their size suggests, so please do not weaken them:
 
 - the `is_valid_paraphrase` rejection cases, because a paraphrase that drifts to a
   different question still carries the original answer as its label — a bad rewrite does
   not produce a useless training example, it produces a wrong one;
 - the `anchors.disjointness_report()` assertion, because if evaluation text leaks into the
   training anchor pool then the retention number becomes a training metric and starts
-  flattering every bake.
+  flattering every bake;
+- `test_an_ambiguous_answer_is_never_inverted`, because a synthesized inverse built on an
+  answer that identifies two memories is a confident falsehood that trains cleanly and
+  that nothing downstream detects;
+- `test_a_widened_question_that_is_a_probe_is_dropped_not_trained`, because a synthesized
+  phrasing that is also the probe turns the recall number back into a memorisation score,
+  which is the one thing every broken method also achieves.
 
 ## The standard for training-recipe changes
 
@@ -68,9 +74,17 @@ memory system on recall alone:
 So a change that reports one number is not evaluable, however good that number is. Report
 all three, before and after, from the same memory set.
 
-The same requirement applies to `engram/examples.py`, `engram/anchors.py` and
-`engram/paraphrase.py`. Those files decide what the optimizer sees, and *data selection is
+The same requirement applies to `engram/examples.py`, `engram/anchors.py`,
+`engram/widen.py` and `engram/paraphrase.py`. Those files decide what the optimizer sees, and *data selection is
 the thing this project found was causing the damage.*
+
+`engram/address.py` is a second mechanism rather than a change to the recipe, but it
+carries the same standard: a change to the addressed engine's defaults or its gate
+comes with recall, retention, perplexity and the gate's own `leak_replay` /
+`leak_retain` numbers — a gate that answers an untaught question with a stored value
+has corrupted the model, and that is exactly the failure the retention gate exists to
+catch. The engine's own bake on a six-memory store is in
+[`docs/ADDRESSED_ENGINE.md`](docs/ADDRESSED_ENGINE.md).
 
 ### What to include in the pull request
 
@@ -110,7 +124,7 @@ fell from 0.44 to 0.06 while the aggregate rose 13.1pp. `before["retention_detai
 
 ### Settings that are documented as load-bearing
 
-`paraphrases_per_fact`, `anchor_weight`, `anchor_every`, `anchor_batch_size` and above all
+`paraphrases_per_fact`, `widen`, `anchor_weight`, `anchor_every`, `anchor_batch_size` and above all
 `anchor_prose_frac` are marked LOAD-BEARING in `engram/config.py`. They are not off
 limits — they are the settings where a plausible-looking change has already been measured
 to cost most of the result:
@@ -120,6 +134,8 @@ to cost most of the result:
 | 1 phrasing, 9 epochs vs 5 phrasings, 2 epochs | recall 54.5% vs 93.4% at equal optimizer steps |
 | `anchor_prose_frac` 1.0 → 0.5 | recall 91.2% → 10.8% |
 | `anchor_prose_frac` 1.0 → 0.2 | recall 91.2% → 8.0% |
+| `widen` True → False | recall 99.2% → 91.2%, factual recall 100.0% → 81.3% |
+| widened examples left out of the `replay_ratio` count | retention 83.3% → 75.0% on an 8-memory store |
 
 `anchor_prose_frac` in particular is a cliff, not a dial. If you want to move it, the
 question-shaped anchors are still present in `_anchor_pool()` precisely so that anyone can
@@ -140,7 +156,7 @@ and a description of what broke, in the usual way. No bake numbers required.
 
 | area | files |
 |---|---|
-| Research core | `engram/{config,anchors,paraphrase,examples,engine,trainer}.py` |
+| Research core | `engram/{config,anchors,paraphrase,widen,examples,engine,trainer,address}.py` |
 | Backend | `engram/{store,jobs,api,cli}.py`, `tests/test_store.py`, `tests/test_api.py` |
 | Frontend | `web/**` |
 | Docs | `README.md`, `docs/**`, `CONTRIBUTING.md` |

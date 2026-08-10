@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import gc
 import json
-import re
 import sys
 import threading
 import time
@@ -34,7 +33,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, jobs, store
+from . import config, jobs, store, widen
 from .config import TrainConfig
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -125,7 +124,7 @@ def _load_model(bake_id: str | None):
     if bake_id:
         bake = store.get_bake(bake_id)
         if bake and bake.get("adapter_path"):
-            return engine.load_with_adapter(bake["adapter_path"])
+            return engine.load_bake(bake)
     return engine.load_base()
 
 
@@ -264,65 +263,13 @@ def remove_memory(memory_id: str):
     return {"ok": True}
 
 
-SUGGEST_SYSTEM = (
-    "You turn a statement into questions that can be answered from it. "
-    "Write up to three short question and answer pairs. Each answer must be a name, "
-    "a number or a short phrase copied from the statement. "
-    "Reply with one pair per line in the form Q: ... | A: ... and nothing else."
-)
-
-_QA_LINE = re.compile(r"Q\s*[:.\-]\s*(?P<q>[^|\n]+?)\s*\|\s*A\s*[:.\-]\s*(?P<a>[^\n]+)",
-                      re.I)
-
-
-def _parse_suggestions(raw: str) -> list[dict]:
-    """Read Q/A pairs out of whatever the model produced.
-
-    A small instruct model will sometimes answer in JSON, sometimes in the requested
-    form, and sometimes in prose. Both structured shapes are accepted and anything else
-    yields nothing — these are a drafting convenience, and a malformed suggestion shown
-    as a real one is worse than no suggestion.
-    """
-    out: list[dict] = []
-    start, end = raw.find("["), raw.rfind("]")
-    if 0 <= start < end:
-        try:
-            for item in json.loads(raw[start:end + 1]):
-                q = str(item.get("question", "")).strip()
-                a = str(item.get("answer", "")).strip()
-                if q and a:
-                    out.append({"question": q, "answer": a})
-        except (ValueError, AttributeError, TypeError):
-            out = []
-    if not out:
-        for match in _QA_LINE.finditer(raw):
-            q, a = match.group("q").strip(), match.group("a").strip()
-            if q and a:
-                out.append({"question": q if q.endswith("?") else q + "?",
-                            "answer": a})
-    return out[:3]
-
-
-def _suggest_qa(model, tok, text: str) -> list[dict]:
-    """Draft questions for a memory, using the memory text on purpose.
-
-    This is the one generation path that puts a memory into a prompt, and it is safe
-    because it is not a recall claim — nothing is measured here and nothing is saved.
-    `engine.answer` is not used precisely because it would (correctly) refuse this.
-    """
-    prompt = tok.apply_chat_template(
-        [{"role": "system", "content": SUGGEST_SYSTEM},
-         {"role": "user", "content": f"Statement: {text.strip()}"}],
-        tokenize=False, add_generation_prompt=True,
-    )
-    enc = tok(prompt, return_tensors="pt", add_special_tokens=False).to(model.device)
-    out = model.generate(**enc, max_new_tokens=192, do_sample=False,
-                         pad_token_id=tok.pad_token_id)
-    raw = tok.decode(out[0][enc["input_ids"].shape[1]:], skip_special_tokens=True)
-    try:
-        return _parse_suggestions(raw)
-    except Exception:
-        return []
+# Drafting lives in `widen`, because a bake needs the same thing for a memory the user
+# never wrote a question for: `widen.draft_facts` teaches from these pairs instead of
+# offering them. One implementation, so the UI's suggestion and the bake's synthesized
+# question are the same question.
+SUGGEST_SYSTEM = widen.SUGGEST_SYSTEM
+_parse_suggestions = widen._parse_suggestions
+_suggest_qa = widen.suggest_qa
 
 
 @app.post("/api/memories/{memory_id}/suggest")
